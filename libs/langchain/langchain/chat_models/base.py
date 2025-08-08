@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import importlib
+import inspect
 import warnings
 from collections.abc import AsyncIterator, Iterator, Sequence
 from importlib import util
@@ -329,6 +331,72 @@ def init_chat_model(
     )
 
 
+def _find_chat_model_in_module(module_name: str) -> type[BaseChatModel] | None:
+    """
+    Import a module and return the most relevant subclass of BaseChatModel.
+
+    Selection priority: The alphabetically first subclass.
+
+    Args:
+        module_name: Full Python module path (e.g., "langchain_openai.chat_models").
+
+    Returns:
+        The most relevant subclass of BaseChatModel found in the module, or None if not found.
+    """
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError:
+        return None
+
+    subclasses = [
+        obj
+        for _, obj in inspect.getmembers(mod, inspect.isclass)
+        if issubclass(obj, BaseChatModel) and obj is not BaseChatModel
+    ]
+
+    if not subclasses:
+        return None
+
+    # deterministic choice (alphabetical order)
+    selected = sorted(subclasses, key=lambda c: c.__name__)[0]
+    return selected
+
+
+def _find_chat_model_for_provider(provider: str) -> type[BaseChatModel] | None:
+    """
+    Search for a subclass of BaseChatModel in standard submodules of `langchain_{provider}`.
+
+    The search order is:
+    - langchain_{provider}
+    - langchain_{provider}.chat_models
+    - langchain_{provider}.models
+    - langchain_{provider}.model_garden
+
+    If multiple subclasses are found in a module, selection priority is
+    the alphabetically first class name.
+
+    Args:
+        provider: Name of the provider (e.g., "openai", "anthropic").
+
+    Returns:
+        The most relevant subclass of BaseChatModel found, or None if not found.
+    """
+    base_module = f"langchain_{provider}"
+    candidates = [
+        base_module,
+        f"{base_module}.chat_models",
+        f"{base_module}.models",
+        f"{base_module}.model_garden",
+    ]
+
+    for module_path in candidates:
+        cls = _find_chat_model_in_module(module_path)
+        if cls:
+            return cls
+
+    return None
+
+
 def _init_chat_model_helper(
     model: str,
     *,
@@ -452,6 +520,11 @@ def _init_chat_model_helper(
         from langchain_perplexity import ChatPerplexity
 
         return ChatPerplexity(model=model, **kwargs)
+
+    chat_cls = _find_chat_model_for_provider(model_provider)
+    if chat_cls:
+        return chat_cls(model=model, **kwargs)
+
     supported = ", ".join(_SUPPORTED_PROVIDERS)
     msg = (
         f"Unsupported {model_provider=}.\n\nSupported model providers are: {supported}"
@@ -508,11 +581,7 @@ def _attempt_infer_model_provider(model_name: str) -> Optional[str]:
 
 
 def _parse_model(model: str, model_provider: Optional[str]) -> tuple[str, str]:
-    if (
-        not model_provider
-        and ":" in model
-        and model.split(":")[0] in _SUPPORTED_PROVIDERS
-    ):
+    if not model_provider and ":" in model:
         model_provider = model.split(":")[0]
         model = ":".join(model.split(":")[1:])
     model_provider = model_provider or _attempt_infer_model_provider(model)
